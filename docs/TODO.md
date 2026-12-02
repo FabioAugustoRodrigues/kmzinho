@@ -1,12 +1,12 @@
 # TODO
 
 ## Coverage and search
-- [x] Constant-memory import: CSV rows stream into `cnefe_staging` and are merged in
-  SQL (Limeira: 128 MB → 8 MB), so a city of any size fits.
+- [x] Constant-memory import: house-number rows stream into `cnefe_import_points` and
+  are merged in SQL (Limeira: 128 MB → 8 MB), so a city of any size fits.
 - [x] Import every Brazilian city: `bin/import-cnefe.php --state SP` or `--all`,
   resumable (skips cities already imported) and going on past failures.
-- [ ] Faster merge: group by an integer or binary street key instead of the collated
-  `VARCHAR` columns, which dominate the import time.
+- [x] Faster merge: streets counted in PHP, all-numeric staging, no `fgetcsv()`
+  (Limeira: 17.6 s → 6 s).
 - [ ] **Fast autocomplete in big cities** with full-text search (MySQL `FULLTEXT` with
   the `ngram` parser, or a trigram index), scoring only the candidates it returns.
 - [ ] **Real routes beyond Limeira**: clip several cities into the OSRM map, or

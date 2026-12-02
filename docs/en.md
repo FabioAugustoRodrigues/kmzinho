@@ -117,9 +117,10 @@ docker compose exec api php bin/import-cnefe.php --all        # the country's ~5
 
 It looks up the municipality's IBGE code, downloads its CNEFE file (a few MB, cached
 in `data/cnefe/`; the extracted CSV is deleted after the import), merges apartments of the same number, and loads streets and house
-numbers. The CSV rows go first into the `cnefe_staging` table and are merged in SQL
-(`GROUP BY`), so PHP's memory does not grow with the size of the city (about 8 MB).
-Limeira takes about 20 seconds. Without an import the city still works,
+numbers. Streets (a few thousand per city) are counted in PHP; the house-number rows go
+into the `cnefe_import_points` table, all numeric columns, and are merged in SQL
+(`GROUP BY`). So PHP's memory follows the number of streets, never the size of the
+file. Limeira takes about 6 seconds. Without an import the city still works,
 through Nominatim only, and without street-name correction.
 
 `--state` and `--all` skip cities already imported, so a stopped run resumes where it

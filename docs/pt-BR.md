@@ -120,9 +120,10 @@ docker compose exec api php bin/import-cnefe.php --all        # as ~5.570 cidade
 
 O script descobre o código IBGE do município, baixa o arquivo do CNEFE (alguns MB,
 guardados em `data/cnefe/`; o CSV extraído é apagado depois da importação), junta os apartamentos de um mesmo número e carrega ruas e
-números. As linhas do CSV vão primeiro para a tabela `cnefe_staging` e são juntadas em
-SQL (`GROUP BY`), então a memória do PHP não cresce com o tamanho da cidade (cerca de
-8 MB). Limeira leva cerca de 20 segundos. Sem importação a cidade continua
+números. As ruas (poucos milhares por cidade) são contadas no PHP; as linhas com número
+vão para a tabela `cnefe_import_points`, só com colunas numéricas, e são juntadas em SQL
+(`GROUP BY`). Assim a memória do PHP acompanha o número de ruas, nunca o tamanho do
+arquivo. Limeira leva cerca de 6 segundos. Sem importação a cidade continua
 funcionando, só pelo Nominatim e sem correção de nomes de rua.
 
 `--state` e `--all` pulam as cidades já importadas, então uma execução interrompida

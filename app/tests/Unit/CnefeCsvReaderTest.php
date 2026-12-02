@@ -72,6 +72,28 @@ class CnefeCsvReaderTest extends TestCase
         }
     }
 
+    public function testRepeatedStreetsAreCleanedTheSameWay(): void
+    {
+        $rows = $this->read([
+            '1;13480005;CENTRO;RUA;;BARAO DE CAMPINAS;10;;-22.56;-47.40;1',
+            '2;13480005;CENTRO;RUA;;BARAO DE CAMPINAS;12;;-22.56;-47.40;1',
+            '3;13480005;CENTRO;RUA;;SEM DENOMINACAO;14;;-22.56;-47.40;1',
+            '4;13480005;CENTRO;RUA;;SEM DENOMINACAO;16;;-22.56;-47.40;1',
+        ]);
+
+        $this->assertCount(2, $rows);
+        $this->assertSame($rows[0]['name_normalized'], $rows[1]['name_normalized']);
+        $this->assertSame('Rua Barao de Campinas', $rows[1]['name']);
+    }
+
+    public function testParsesQuotedFields(): void
+    {
+        $rows = $this->read(['1;13480005;"VILA; NOVA";RUA;;"JOSE";10;;-22.56;-47.40;1']);
+
+        $this->assertSame('Vila; Nova', $rows[0]['neighborhood']);
+        $this->assertSame('Rua Jose', $rows[0]['name']);
+    }
+
     public function testDropsMalformedPostalCodes(): void
     {
         $rows = $this->read(['1;1348;CENTRO;RUA;;JOSE;10;;-22.56;-47.40;1']);

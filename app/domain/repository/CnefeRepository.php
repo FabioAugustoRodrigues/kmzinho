@@ -12,10 +12,11 @@ use Throwable;
 class CnefeRepository extends RepositoryAbstract
 {
     /**
-     * Rows per multi-row INSERT into cnefe_staging: 10 placeholders each, far
-     * below MySQL's 65,535 and max_allowed_packet.
+     * Rows per multi-row INSERT (8 and 5 placeholders each): far below
+     * MySQL's 65,535 placeholders and max_allowed_packet.
      */
-    private const STAGE_BATCH = 1000;
+    private const STAGE_BATCH = 2000;
+    private const STREET_BATCH = 1000;
 
     /**
      * @return array{city_code: int, name: string}|null
@@ -193,27 +194,25 @@ class CnefeRepository extends RepositoryAbstract
     }
 
     /**
-     * Writes cleaned CSV rows of a city into cnefe_staging, in batches, as
-     * they arrive: nothing is held in memory beyond one batch.
+     * Writes a city's house-number rows into cnefe_import_points, in batches,
+     * as they arrive: nothing is held in memory beyond one batch.
      *
-     * @param iterable<array{street_type: string, name_normalized: string, name: string,
-     *     neighborhood: string, number: ?int, lat: ?string, lng: ?string, geo_level: ?int,
-     *     postal_code: ?string}> $rows
+     * @param iterable<array{street_key: int, number: int, lat: string, lng: string, geo_level: int,
+     *     postal_code: ?string}> $points in CSV order
      *
      * @return int rows staged
      */
-    public function stage(int $cityCode, iterable $rows): int
+    public function stage(int $cityCode, iterable $points): int
     {
         $pdo = Connection::getConnection();
         $batch = [];
-        $total = 0;
+        $seq = 0;
 
-        foreach ($rows as $row) {
+        foreach ($points as $point) {
             $batch[] = [
-                $cityCode, $row['street_type'], $row['name_normalized'], $row['name'], $row['neighborhood'],
-                $row['number'], $row['lat'], $row['lng'], $row['geo_level'], $row['postal_code'],
+                $cityCode, $seq++, $point['street_key'], $point['number'],
+                $point['lat'], $point['lng'], $point['geo_level'], $point['postal_code'],
             ];
-            $total++;
 
             if (count($batch) === self::STAGE_BATCH) {
                 $this->insertStaged($pdo, $batch);
@@ -223,30 +222,32 @@ class CnefeRepository extends RepositoryAbstract
 
         $this->insertStaged($pdo, $batch);
 
-        return $total;
+        return $seq;
     }
 
     public function clearStaging(int $cityCode): void
     {
         Connection::getConnection()
-            ->prepare("DELETE FROM cnefe_staging WHERE city_code = :city")
+            ->prepare("DELETE FROM cnefe_import_points WHERE city_code = :city")
             ->execute([':city' => $cityCode]);
     }
 
     /**
-     * Replaces everything known about a city with its staged rows, merged in
-     * SQL, in one transaction: a failed import never leaves it half-loaded.
+     * Replaces everything known about a city with its streets and staged
+     * points, merged in SQL, in one transaction: a failed import never
+     * leaves it half-loaded.
      *
-     * The merge rules: a street's name and neighborhood are the most frequent
-     * among its rows; a house number keeps only the rows of its most precise
+     * The merge rule: a house number keeps only the rows of its most precise
      * geo_level, averages their coordinates and takes the most frequent
-     * postal code. Ties go to the value seen first in the CSV.
+     * postal code (ties go to the one seen first in the CSV).
      *
      * @param array{city_code: int, state: string, name: string, name_normalized: string} $city
+     * @param array<int, array{key: int, street_type: string, name_normalized: string, name: string,
+     *     neighborhood: string}> $streets every street of the import, see CnefeStreetTally
      *
      * @return array{streets: int, addresses: int}
      */
-    public function replaceCityFromStaging(array $city): array
+    public function replaceCityFromStaging(array $city, array $streets): array
     {
         $pdo = Connection::getConnection();
         $code = $city['city_code'];
@@ -254,8 +255,8 @@ class CnefeRepository extends RepositoryAbstract
 
         try {
             $this->deleteCity($pdo, $code);
-            $this->insertStreetsFromStaging($pdo, $code);
-            $this->insertAddressesFromStaging($pdo, $code);
+            $streetIds = $this->insertStreets($pdo, $code, $streets);
+            $this->insertAddressesFromStaging($pdo, $code, $streetIds);
 
             $pdo->prepare(
                 "UPDATE cnefe_streets s
@@ -304,73 +305,92 @@ class CnefeRepository extends RepositoryAbstract
         return ['streets' => (int) $totals['streets'], 'addresses' => (int) $totals['addresses']];
     }
 
-    private function insertStreetsFromStaging(PDO $pdo, int $cityCode): void
+    /**
+     * @param array<int, array{key: int, street_type: string, name_normalized: string, name: string,
+     *     neighborhood: string}> $streets
+     *
+     * @return array<int, int> street key => cnefe_streets.id
+     */
+    private function insertStreets(PDO $pdo, int $cityCode, array $streets): array
     {
-        // Streets go in CSV order (first_id), as the old in-memory import did.
-        $pdo->prepare(
-            "INSERT INTO cnefe_streets (city_code, street_type, name, name_normalized, neighborhood, address_count)
-             WITH streets AS (
-                 SELECT street_type, name_normalized, MIN(id) AS first_id
-                 FROM cnefe_staging WHERE city_code = :city1
-                 GROUP BY street_type, name_normalized
-             ),
-             names AS (
-                 SELECT street_type, name_normalized, name,
-                        ROW_NUMBER() OVER (PARTITION BY street_type, name_normalized
-                                           ORDER BY COUNT(*) DESC, MIN(id)) AS pick
-                 FROM cnefe_staging WHERE city_code = :city2
-                 GROUP BY street_type, name_normalized, name
-             ),
-             neighborhoods AS (
-                 SELECT street_type, name_normalized, neighborhood,
-                        ROW_NUMBER() OVER (PARTITION BY street_type, name_normalized
-                                           ORDER BY COUNT(*) DESC, MIN(id)) AS pick
-                 FROM cnefe_staging WHERE city_code = :city3 AND neighborhood <> ''
-                 GROUP BY street_type, name_normalized, neighborhood
-             )
-             SELECT :city4, s.street_type, n.name, s.name_normalized, COALESCE(h.neighborhood, ''), 0
-             FROM streets s
-             JOIN names n ON n.street_type = s.street_type AND n.name_normalized = s.name_normalized AND n.pick = 1
-             LEFT JOIN neighborhoods h
-                    ON h.street_type = s.street_type AND h.name_normalized = s.name_normalized AND h.pick = 1
-             ORDER BY s.first_id"
-        )->execute([':city1' => $cityCode, ':city2' => $cityCode, ':city3' => $cityCode, ':city4' => $cityCode]);
+        foreach (array_chunk($streets, self::STREET_BATCH) as $chunk) {
+            $rows = [];
+            foreach ($chunk as $street) {
+                array_push($rows, $cityCode, $street['street_type'], $street['name'], $street['name_normalized'], $street['neighborhood']);
+            }
+
+            $placeholders = implode(',', array_fill(0, count($chunk), '(?, ?, ?, ?, ?, 0)'));
+            $pdo->prepare(
+                "INSERT INTO cnefe_streets (city_code, street_type, name, name_normalized, neighborhood, address_count)
+                 VALUES {$placeholders}"
+            )->execute($rows);
+        }
+
+        // Ids are read back rather than assumed consecutive: a multi-row
+        // INSERT does not promise that under concurrent imports.
+        $keys = [];
+        foreach ($streets as $street) {
+            $keys[$street['street_type'] . '|' . $street['name_normalized']] = $street['key'];
+        }
+
+        $statement = $pdo->prepare("SELECT id, street_type, name_normalized FROM cnefe_streets WHERE city_code = :city");
+        $statement->execute([':city' => $cityCode]);
+
+        $ids = [];
+        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $ids[$keys[$row['street_type'] . '|' . $row['name_normalized']]] = (int) $row['id'];
+        }
+
+        return $ids;
     }
 
-    private function insertAddressesFromStaging(PDO $pdo, int $cityCode): void
+    /**
+     * @param array<int, int> $streetIds street key => cnefe_streets.id
+     */
+    private function insertAddressesFromStaging(PDO $pdo, int $cityCode, array $streetIds): void
     {
-        // best: the most precise level of each number; points: only the rows
-        // at that level; postal: the most frequent postal code among them.
-        $pdo->prepare(
+        if (empty($streetIds)) {
+            return;
+        }
+
+        // ranked: each row next to its number's best level; points: only the
+        // rows at that level; postal: the most frequent postal code among them.
+        // The key -> id map travels as JSON, so no extra table is needed.
+        $statement = $pdo->prepare(
             "INSERT INTO cnefe_addresses (street_id, number, lat, lng, geo_level, postal_code)
-             WITH best AS (
-                 SELECT street_type, name_normalized, number, MIN(geo_level) AS geo_level
-                 FROM cnefe_staging WHERE city_code = :city1 AND number IS NOT NULL
-                 GROUP BY street_type, name_normalized, number
+             WITH ranked AS (
+                 SELECT street_key, number, lat, lng, geo_level, postal_code, seq,
+                        MIN(geo_level) OVER (PARTITION BY street_key, number) AS best
+                 FROM cnefe_import_points WHERE city_code = :city
              ),
              points AS (
-                 SELECT t.id, t.street_type, t.name_normalized, t.number, t.lat, t.lng, t.geo_level, t.postal_code
-                 FROM cnefe_staging t
-                 JOIN best b ON b.street_type = t.street_type AND b.name_normalized = t.name_normalized
-                            AND b.number = t.number AND b.geo_level = t.geo_level
-                 WHERE t.city_code = :city2
+                 SELECT street_key, number, lat, lng, geo_level, postal_code, seq FROM ranked WHERE geo_level = best
              ),
              postal AS (
-                 SELECT street_type, name_normalized, number, postal_code,
-                        ROW_NUMBER() OVER (PARTITION BY street_type, name_normalized, number
-                                           ORDER BY COUNT(*) DESC, MIN(id)) AS pick
+                 SELECT street_key, number, postal_code,
+                        ROW_NUMBER() OVER (PARTITION BY street_key, number ORDER BY COUNT(*) DESC, MIN(seq)) AS pick
                  FROM points WHERE postal_code IS NOT NULL
-                 GROUP BY street_type, name_normalized, number, postal_code
+                 GROUP BY street_key, number, postal_code
+             ),
+             merged AS (
+                 SELECT street_key, number, ROUND(AVG(lat), 7) AS lat, ROUND(AVG(lng), 7) AS lng,
+                        MIN(geo_level) AS geo_level
+                 FROM points GROUP BY street_key, number
              )
-             SELECT s.id, p.number, ROUND(AVG(p.lat), 7), ROUND(AVG(p.lng), 7), MIN(p.geo_level), MIN(c.postal_code)
-             FROM points p
-             JOIN cnefe_streets s
-               ON s.city_code = :city3 AND s.street_type = p.street_type AND s.name_normalized = p.name_normalized
-             LEFT JOIN postal c ON c.street_type = p.street_type AND c.name_normalized = p.name_normalized
-                               AND c.number = p.number AND c.pick = 1
-             GROUP BY s.id, p.number
-             ORDER BY s.id, p.number"
-        )->execute([':city1' => $cityCode, ':city2' => $cityCode, ':city3' => $cityCode]);
+             SELECT m.street_id, p.number, p.lat, p.lng, p.geo_level, c.postal_code
+             FROM merged p
+             JOIN JSON_TABLE(:map, '$[*]' COLUMNS (street_key INT UNSIGNED PATH '$[0]', street_id BIGINT UNSIGNED PATH '$[1]')) m
+               ON m.street_key = p.street_key
+             LEFT JOIN postal c ON c.street_key = p.street_key AND c.number = p.number AND c.pick = 1
+             ORDER BY m.street_id, p.number"
+        );
+
+        $map = [];
+        foreach ($streetIds as $key => $id) {
+            $map[] = [$key, $id];
+        }
+
+        $statement->execute([':city' => $cityCode, ':map' => json_encode($map)]);
     }
 
     private function deleteCity(PDO $pdo, int $cityCode): void
@@ -394,10 +414,9 @@ class CnefeRepository extends RepositoryAbstract
             return;
         }
 
-        $placeholders = implode(',', array_fill(0, count($rows), '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'));
+        $placeholders = implode(',', array_fill(0, count($rows), '(?, ?, ?, ?, ?, ?, ?, ?)'));
         $pdo->prepare(
-            "INSERT INTO cnefe_staging
-                 (city_code, street_type, name_normalized, name, neighborhood, number, lat, lng, geo_level, postal_code)
+            "INSERT INTO cnefe_import_points (city_code, seq, street_key, number, lat, lng, geo_level, postal_code)
              VALUES {$placeholders}"
         )->execute(array_merge(...$rows));
     }

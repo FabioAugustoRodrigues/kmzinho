@@ -32,6 +32,18 @@ class CnefeCsvReader
 
     private const LOWERCASE_WORDS = ['de', 'da', 'do', 'dos', 'das', 'e'];
 
+    /**
+     * Normalizing a street costs several regexes, and a city repeats each
+     * street on hundreds of rows: results are cached per raw spelling. The
+     * caches grow with the number of distinct streets, not of rows.
+     *
+     * @var array<string, array{0: string, 1: string, 2: string}|false> raw => [type, normalized, display] or false (unnamed)
+     */
+    private array $streetCache = [];
+
+    /** @var array<string, string> raw neighborhood => display name */
+    private array $neighborhoodCache = [];
+
     public function __construct(private AddressNormalizer $normalizer)
     {
     }
@@ -51,10 +63,14 @@ class CnefeCsvReader
             throw new RuntimeException("Cannot open {$csvPath}.");
         }
 
+        $this->streetCache = [];
+        $this->neighborhoodCache = [];
+
         try {
             $columns = $this->readHeader($handle);
 
-            while (($row = fgetcsv($handle, 0, ';')) !== false) {
+            while (($line = fgets($handle)) !== false) {
+                $row = $this->split($line);
                 if (count($row) < count($columns)) {
                     continue;
                 }
@@ -70,12 +86,25 @@ class CnefeCsvReader
     }
 
     /**
+     * CNEFE files have no quoted fields, and explode() is about 15x faster
+     * than fgetcsv() on them; a line with a quote still gets a real parse.
+     *
+     * @return string[]
+     */
+    private function split(string $line): array
+    {
+        $line = rtrim($line, "\r\n");
+
+        return str_contains($line, '"') ? str_getcsv($line, ';') : explode(';', $line);
+    }
+
+    /**
      * @return array<string, int> column name => index
      */
     private function readHeader($handle): array
     {
-        $header = fgetcsv($handle, 0, ';');
-        $columns = is_array($header) ? array_flip(array_map('trim', $header)) : [];
+        $header = fgets($handle);
+        $columns = is_string($header) ? array_flip(array_map('trim', $this->split($header))) : [];
 
         $missing = array_diff(self::COLUMNS, array_keys($columns));
         if (!empty($missing)) {
@@ -97,18 +126,16 @@ class CnefeCsvReader
 
     private function clean(array $row): ?array
     {
-        $rawName = preg_replace('/\s+/', ' ', trim($row['NOM_TITULO_SEGLOGR'] . ' ' . $row['NOM_SEGLOGR']));
-        $nameNormalized = $this->normalizer->normalizeStreet($rawName);
-
-        if ($nameNormalized === '' || str_contains($nameNormalized, self::UNNAMED)) {
+        $street = $this->street($row['NOM_TIPO_SEGLOGR'], $row['NOM_TITULO_SEGLOGR'], $row['NOM_SEGLOGR']);
+        if ($street === false) {
             return null;
         }
 
         $cleaned = [
-            'street_type' => $this->normalizer->normalizeText($row['NOM_TIPO_SEGLOGR']),
-            'name_normalized' => $nameNormalized,
-            'name' => $this->displayName(trim($row['NOM_TIPO_SEGLOGR'] . ' ' . $rawName)),
-            'neighborhood' => $this->displayName($row['DSC_LOCALIDADE']),
+            'street_type' => $street[0],
+            'name_normalized' => $street[1],
+            'name' => $street[2],
+            'neighborhood' => $this->neighborhoodCache[$row['DSC_LOCALIDADE']] ??= $this->displayName($row['DSC_LOCALIDADE']),
             'number' => null,
             'lat' => null,
             'lng' => null,
@@ -133,6 +160,30 @@ class CnefeCsvReader
             'geo_level' => $level,
             'postal_code' => preg_match('/^\d{8}$/', $row['CEP']) === 1 ? $row['CEP'] : null,
         ] + $cleaned;
+    }
+
+    /**
+     * @return array{0: string, 1: string, 2: string}|false [type, normalized name, display name], false if unnamed
+     */
+    private function street(string $type, string $title, string $name): array|false
+    {
+        $key = "{$type}\0{$title}\0{$name}";
+        if (isset($this->streetCache[$key])) {
+            return $this->streetCache[$key];
+        }
+
+        $rawName = preg_replace('/\s+/', ' ', trim($title . ' ' . $name));
+        $nameNormalized = $this->normalizer->normalizeStreet($rawName);
+
+        if ($nameNormalized === '' || str_contains($nameNormalized, self::UNNAMED)) {
+            return $this->streetCache[$key] = false;
+        }
+
+        return $this->streetCache[$key] = [
+            $this->normalizer->normalizeText($type),
+            $nameNormalized,
+            $this->displayName(trim($type . ' ' . $rawName)),
+        ];
     }
 
     /**

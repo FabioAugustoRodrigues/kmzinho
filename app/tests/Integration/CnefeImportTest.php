@@ -5,13 +5,16 @@ namespace app\tests\Integration;
 use app\database\Connection;
 use app\domain\geo\AddressNormalizer;
 use app\domain\geo\CnefeCsvReader;
+use app\domain\geo\CnefeDownloader;
 use app\domain\repository\CnefeRepository;
+use app\domain\service\CnefeImportService;
 use app\tests\Fixture\CnefeFixture;
 use PDO;
 
 /**
  * The merge rules of a CNEFE import, run for real: CSV -> reader ->
- * cnefe_staging -> SQL merge -> cnefe_streets / cnefe_addresses.
+ * street tally + cnefe_import_points -> SQL merge -> cnefe_streets /
+ * cnefe_addresses. Only the download is left out.
  */
 class CnefeImportTest extends DatabaseTestCase
 {
@@ -153,41 +156,43 @@ class CnefeImportTest extends DatabaseTestCase
         $this->assertCount(1, $this->repository->listCities());
     }
 
+    public function testLeavesNoStagedRowsBehind(): void
+    {
+        $this->import(['1;13480005;CENTRO;RUA;;JOSE;10;;-22.56;-47.40;1']);
+
+        $this->assertSame(0, (int) Connection::getConnection()->query('SELECT COUNT(*) FROM cnefe_import_points')->fetchColumn());
+    }
+
     public function testClearStagingOnlyTouchesItsCity(): void
     {
-        $this->repository->stage(self::CITY, $this->rows(['1;13480005;CENTRO;RUA;;JOSE;10;;-22.56;-47.40;1']));
-        $this->repository->stage(self::CITY + 1, $this->rows(['1;13480005;CENTRO;RUA;;JOSE;10;;-22.56;-47.40;1']));
+        $point = ['street_key' => 0, 'number' => 10, 'lat' => '-22.56', 'lng' => '-47.40', 'geo_level' => 1, 'postal_code' => null];
+        $this->repository->stage(self::CITY, [$point]);
+        $this->repository->stage(self::CITY + 1, [$point]);
 
         $this->repository->clearStaging(self::CITY);
 
         $this->assertSame(
             [self::CITY + 1],
-            array_map('intval', Connection::getConnection()->query('SELECT DISTINCT city_code FROM cnefe_staging')->fetchAll(PDO::FETCH_COLUMN))
+            array_map('intval', Connection::getConnection()->query('SELECT DISTINCT city_code FROM cnefe_import_points')->fetchAll(PDO::FETCH_COLUMN))
         );
     }
 
     /**
-     * Same steps as CnefeImportService::import(), minus the download.
-     *
      * @return array{streets: int, addresses: int}
      */
     private function import(array $csvRows): array
     {
-        $this->repository->clearStaging(self::CITY);
-        $this->repository->stage(self::CITY, $this->rows($csvRows));
-        $counts = $this->repository->replaceCityFromStaging(
-            ['city_code' => self::CITY, 'state' => 'SP', 'name' => 'Teste', 'name_normalized' => 'teste']
-        );
-        $this->repository->clearStaging(self::CITY);
-
-        return $counts;
-    }
-
-    private function rows(array $csvRows): iterable
-    {
         file_put_contents($this->path, self::HEADER . "\n" . implode("\n", $csvRows) . "\n");
 
-        return (new CnefeCsvReader(new AddressNormalizer()))->rows($this->path);
+        $service = new CnefeImportService(
+            $this->createMock(CnefeDownloader::class),
+            new CnefeCsvReader(new AddressNormalizer()),
+            $this->repository,
+            new AddressNormalizer()
+        );
+        $result = $service->importFile('SP', ['code' => self::CITY, 'name' => 'Teste'], $this->path);
+
+        return ['streets' => $result['streets'], 'addresses' => $result['addresses']];
     }
 
     private function street(string $nameNormalized): array

@@ -107,29 +107,31 @@ CREATE TABLE IF NOT EXISTS cnefe_addresses (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ---------------------------------------------------------------------
--- cnefe_staging
--- Scratch space for an import: the CSV's rows, cleaned but not merged,
--- one per dwelling. Merging them in SQL (GROUP BY) instead of in a PHP
--- array keeps the importer's memory flat for any city size. Rows of a
--- city exist only while it is being imported. id keeps the CSV order,
--- which breaks ties when picking the most frequent name or postal code.
--- number is NULL for rows that only vote for the street's name.
+-- cnefe_import_points
+-- Scratch space for an import: one row per dwelling of the CSV that has a
+-- usable house number, not yet merged. Merging them in SQL (GROUP BY)
+-- instead of in a PHP array keeps the importer's memory flat for any city
+-- size. Street names are counted in PHP (they are few), so every column
+-- here is a number: street_key indexes the import's own street list, and
+-- seq is the CSV order, which breaks ties when picking the most frequent
+-- postal code. Rows of a city exist only while it is being imported;
+-- the primary key keeps them together, so concurrent imports of different
+-- cities do not get in each other's way.
 -- ---------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS cnefe_staging (
-    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+CREATE TABLE IF NOT EXISTS cnefe_import_points (
     city_code INT UNSIGNED NOT NULL,
-    street_type VARCHAR(40) NOT NULL,
-    name_normalized VARCHAR(150) NOT NULL,
-    name VARCHAR(160) NOT NULL,
-    neighborhood VARCHAR(120) NOT NULL,
-    number INT UNSIGNED NULL,
-    lat DECIMAL(10,7) NULL,
-    lng DECIMAL(10,7) NULL,
-    geo_level TINYINT UNSIGNED NULL,
+    seq INT UNSIGNED NOT NULL,
+    street_key INT UNSIGNED NOT NULL,
+    number INT UNSIGNED NOT NULL,
+    lat DECIMAL(10,7) NOT NULL,
+    lng DECIMAL(10,7) NOT NULL,
+    geo_level TINYINT UNSIGNED NOT NULL,
     postal_code CHAR(8) NULL,
-    PRIMARY KEY (id),
-    KEY idx_cnefe_staging_street (city_code, street_type, name_normalized, number, geo_level)
+    PRIMARY KEY (city_code, seq)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Replaced by cnefe_import_points; it only ever held rows mid-import.
+DROP TABLE IF EXISTS cnefe_staging;
 
 -- ---------------------------------------------------------------------
 -- provider_throttle
