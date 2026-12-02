@@ -27,6 +27,24 @@ class CnefeDownloader
      */
     public function findMunicipality(string $state, string $city): array
     {
+        $wanted = $this->normalizer->normalizeText($city);
+
+        foreach ($this->listMunicipalities($state) as $municipality) {
+            if ($this->normalizer->normalizeText($municipality['name']) === $wanted) {
+                return $municipality;
+            }
+        }
+
+        throw new RuntimeException("Municipality '{$city}' not found in " . strtoupper($state) . '.');
+    }
+
+    /**
+     * Every municipality of a state, from IBGE's localities API.
+     *
+     * @return array<int, array{code: int, name: string}>
+     */
+    public function listMunicipalities(string $state): array
+    {
         $state = strtoupper($state);
         $municipalities = $this->httpClient->getJson("{$this->localitiesApiUrl}/estados/{$state}/municipios");
 
@@ -34,14 +52,10 @@ class CnefeDownloader
             throw new RuntimeException("Could not list the municipalities of {$state} from IBGE.");
         }
 
-        $wanted = $this->normalizer->normalizeText($city);
-        foreach ($municipalities as $municipality) {
-            if ($this->normalizer->normalizeText($municipality['nome'] ?? '') === $wanted) {
-                return ['code' => (int) $municipality['id'], 'name' => $municipality['nome']];
-            }
-        }
-
-        throw new RuntimeException("Municipality '{$city}' not found in {$state}.");
+        return array_values(array_map(
+            fn (array $municipality) => ['code' => (int) $municipality['id'], 'name' => (string) $municipality['nome']],
+            array_filter($municipalities, fn ($municipality) => isset($municipality['id'], $municipality['nome']))
+        ));
     }
 
     /**
@@ -56,13 +70,27 @@ class CnefeDownloader
 
         $zipPath = "{$dir}/cnefe.zip";
         if (!is_file($zipPath)) {
+            // Downloaded under another name and renamed only when complete: an
+            // interrupted run (Ctrl+C in a long --all) never leaves a cut zip
+            // in the cache.
             $url = $this->findZipUrl($state, $code);
-            if (!$this->httpClient->download($url, $zipPath, self::DOWNLOAD_TIMEOUT_SECONDS)) {
+            $partPath = "{$zipPath}.part";
+            if (!$this->httpClient->download($url, $partPath, self::DOWNLOAD_TIMEOUT_SECONDS)) {
                 throw new RuntimeException("Download failed: {$url}");
             }
+            rename($partPath, $zipPath);
         }
 
         return $this->extractCsv($zipPath, $dir);
+    }
+
+    /**
+     * The extracted CSV is about 7x its zip and can be extracted again from
+     * the cached zip: dropping it keeps a whole-country import within disk.
+     */
+    public function discardCsv(string $csvPath): void
+    {
+        @unlink($csvPath);
     }
 
     /**
@@ -94,17 +122,22 @@ class CnefeDownloader
 
         $zip = new ZipArchive();
         if ($zip->open($zipPath) !== true) {
-            throw new RuntimeException("Invalid zip file: {$zipPath} (delete it to download again).");
+            // Removed so the next run downloads it again instead of failing
+            // on the same file forever.
+            @unlink($zipPath);
+            throw new RuntimeException("Invalid zip file: {$zipPath} (removed; run again to download it).");
         }
 
         try {
             for ($i = 0; $i < $zip->numFiles; $i++) {
                 $name = $zip->getNameIndex($i);
                 if (str_ends_with(strtolower($name), '.csv')) {
-                    // basename(): never trust paths inside an archive.
+                    // basename(): never trust paths inside an archive. Always
+                    // extracted afresh: a copy cut short by a killed run must
+                    // not be reused.
                     $target = $dir . '/' . basename($name);
-                    if (!is_file($target)) {
-                        copy("zip://{$zipPath}#{$name}", $target);
+                    if (!copy("zip://{$zipPath}#{$name}", $target)) {
+                        throw new RuntimeException("Cannot extract {$name} from {$zipPath}.");
                     }
 
                     return $target;

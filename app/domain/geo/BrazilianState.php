@@ -37,6 +37,17 @@ final class BrazilianState
         'TO' => 'Tocantins',
     ];
 
+    /**
+     * @return string[] the 27 codes, alphabetically
+     */
+    public static function codes(): array
+    {
+        $codes = array_keys(self::NAMES);
+        sort($codes);
+
+        return $codes;
+    }
+
     public static function isValid(string $code): bool
     {
         return isset(self::NAMES[strtoupper(trim($code))]);

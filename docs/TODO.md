@@ -3,9 +3,8 @@
 ## Coverage and search
 - [x] Constant-memory import: CSV rows stream into `cnefe_staging` and are merged in
   SQL (Limeira: 128 MB → 8 MB), so a city of any size fits.
-- [ ] **Import every Brazilian city automatically**: `--state`/`--all` options that loop
-  over the IBGE municipality list, skip cities already imported and go on past failures.
-  Expect a few hours for the whole country (Limeira: ~20 s for 150k CSV rows).
+- [x] Import every Brazilian city: `bin/import-cnefe.php --state SP` or `--all`,
+  resumable (skips cities already imported) and going on past failures.
 - [ ] Faster merge: group by an integer or binary street key instead of the collated
   `VARCHAR` columns, which dominate the import time.
 - [ ] **Fast autocomplete in big cities** with full-text search (MySQL `FULLTEXT` with

@@ -106,18 +106,27 @@ docker compose exec -T mysql mysql -ugeo_frete -pgeo_frete geo_frete < database/
 
 ### Address base (CNEFE)
 
-Import each city you serve (re-running replaces its previous import):
+Import a city, a state or all of Brazil (re-importing a city replaces its previous
+import):
 
 ```bash
-docker compose exec api php bin/import-cnefe.php SP Limeira
+docker compose exec api php bin/import-cnefe.php SP Limeira   # one city
+docker compose exec api php bin/import-cnefe.php --state SP   # every city of SP
+docker compose exec api php bin/import-cnefe.php --all        # the country's ~5,570 cities
 ```
 
 It looks up the municipality's IBGE code, downloads its CNEFE file (a few MB, cached
-in `data/cnefe/`), merges apartments of the same number, and loads streets and house
+in `data/cnefe/`; the extracted CSV is deleted after the import), merges apartments of the same number, and loads streets and house
 numbers. The CSV rows go first into the `cnefe_staging` table and are merged in SQL
 (`GROUP BY`), so PHP's memory does not grow with the size of the city (about 8 MB).
 Limeira takes about 20 seconds. Without an import the city still works,
 through Nominatim only, and without street-name correction.
+
+`--state` and `--all` skip cities already imported, so a stopped run resumes where it
+left off; `--force` imports them all again. A failing city (download, corrupt file) is
+logged and the batch goes on; at the end the script lists the failures and exits with
+code 1. Running it again, without `--force`, retries only those. `--all` takes a few
+hours and the downloads take a few GB.
 
 > Running it with the host PHP instead (`php bin/import-cnefe.php ...`) needs HTTPS
 > certificates configured; XAMPP ships without them (set `curl.cainfo` in `php.ini`).

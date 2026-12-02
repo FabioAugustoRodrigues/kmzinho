@@ -32,6 +32,17 @@ class CnefeRepository extends RepositoryAbstract
     }
 
     /**
+     * @return int[] IBGE codes of every imported city
+     */
+    public function importedCityCodes(): array
+    {
+        return array_map(
+            'intval',
+            Connection::getConnection()->query("SELECT city_code FROM cnefe_cities")->fetchAll(PDO::FETCH_COLUMN)
+        );
+    }
+
+    /**
      * Every imported city, by state then name.
      *
      * @return array<int, array{city_code: int, state: string, name: string, street_count: int,

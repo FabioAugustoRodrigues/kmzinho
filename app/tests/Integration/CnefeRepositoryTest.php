@@ -53,5 +53,13 @@ class CnefeRepositoryTest extends DatabaseTestCase
     public function testNoCities(): void
     {
         $this->assertSame([], $this->repository->listCities());
+        $this->assertSame([], $this->repository->importedCityCodes());
+    }
+
+    public function testListsImportedCityCodes(): void
+    {
+        CnefeFixture::load();
+
+        $this->assertSame([CnefeFixture::CITY_CODE], $this->repository->importedCityCodes());
     }
 }
