@@ -4,6 +4,7 @@ namespace app\domain\repository;
 
 use app\database\Connection;
 use PDO;
+use PDOException;
 use Throwable;
 
 /**
@@ -17,6 +18,9 @@ class CnefeRepository extends RepositoryAbstract
      */
     private const STAGE_BATCH = 2000;
     private const STREET_BATCH = 1000;
+
+    /** Tries of a city's merge transaction when it loses a deadlock. */
+    private const MERGE_ATTEMPTS = 3;
 
     /**
      * @return array{city_code: int, name: string}|null
@@ -227,9 +231,11 @@ class CnefeRepository extends RepositoryAbstract
 
     public function clearStaging(int $cityCode): void
     {
-        Connection::getConnection()
-            ->prepare("DELETE FROM cnefe_import_points WHERE city_code = :city")
-            ->execute([':city' => $cityCode]);
+        $pdo = Connection::getConnection();
+
+        // No gap locks, so it never blocks another city staging next to it.
+        $pdo->exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        $pdo->prepare("DELETE FROM cnefe_import_points WHERE city_code = :city")->execute([':city' => $cityCode]);
     }
 
     /**
@@ -249,8 +255,34 @@ class CnefeRepository extends RepositoryAbstract
      */
     public function replaceCityFromStaging(array $city, array $streets): array
     {
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                return $this->replaceCityOnce($city, $streets);
+            } catch (PDOException $e) {
+                // Concurrent imports (--jobs) can still deadlock on shared
+                // index pages; MySQL rolled the loser back, so it is safe to
+                // run the whole transaction again.
+                if ($attempt >= self::MERGE_ATTEMPTS || !in_array($e->errorInfo[1] ?? null, [1205, 1213], true)) {
+                    throw $e;
+                }
+                error_log("[CNEFE IMPORT] city {$city['city_code']}: retrying after lock error ({$e->getMessage()})");
+                usleep(random_int(100_000, 500_000) * $attempt);
+            }
+        }
+    }
+
+    /**
+     * @return array{streets: int, addresses: int}
+     */
+    private function replaceCityOnce(array $city, array $streets): array
+    {
         $pdo = Connection::getConnection();
         $code = $city['city_code'];
+
+        // READ COMMITTED takes no gap locks: under the default REPEATABLE
+        // READ, deleting one city's rows locks the index gaps where another
+        // city being imported at the same time needs to insert.
+        $pdo->exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
         $pdo->beginTransaction();
 
         try {

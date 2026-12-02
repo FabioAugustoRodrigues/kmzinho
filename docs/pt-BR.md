@@ -115,7 +115,7 @@ importação anterior):
 ```bash
 docker compose exec api php bin/import-cnefe.php SP Limeira   # uma cidade
 docker compose exec api php bin/import-cnefe.php --state SP   # todas as cidades de SP
-docker compose exec api php bin/import-cnefe.php --all        # as ~5.570 cidades do país
+docker compose exec api php bin/import-cnefe.php --all --jobs 12   # as ~5.570 cidades do país
 ```
 
 O script descobre o código IBGE do município, baixa o arquivo do CNEFE (alguns MB,
@@ -123,14 +123,19 @@ guardados em `data/cnefe/`; o CSV extraído é apagado depois da importação), 
 números. As ruas (poucos milhares por cidade) são contadas no PHP; as linhas com número
 vão para a tabela `cnefe_import_points`, só com colunas numéricas, e são juntadas em SQL
 (`GROUP BY`). Assim a memória do PHP acompanha o número de ruas, nunca o tamanho do
-arquivo. Limeira leva cerca de 6 segundos. Sem importação a cidade continua
+arquivo: a cidade de São Paulo, a maior (50 mil ruas, 5,6 milhões de linhas), fica perto
+de 115 MB, e o script garante pelo menos 512 MB. Limeira leva cerca de 6 segundos. Sem importação a cidade continua
 funcionando, só pelo Nominatim e sem correção de nomes de rua.
 
-`--state` e `--all` pulam as cidades já importadas, então uma execução interrompida
-continua de onde parou; `--force` importa todas de novo. Uma cidade que falha (download,
-arquivo corrompido) vai para o log e o lote segue; no fim o script lista as falhas e
-sai com código 1. Rodar de novo, sem `--force`, tenta só elas. O `--all` leva algumas
-horas e os downloads ocupam alguns GB.
+`--state` e `--all` importam várias cidades ao mesmo tempo, cada uma num processo PHP
+(`--jobs`, padrão 4), começando pelas maiores para que a mais lenta não fique para o fim.
+Pulam as cidades já importadas, então uma execução interrompida continua de onde parou;
+`--force` importa todas de novo. Falhas passageiras de rede são tentadas de novo; uma
+cidade que ainda assim falha (download, arquivo corrompido) vai para o log e o lote segue.
+No fim o script lista as falhas e sai com código 1; rodar de novo, sem `--force`, tenta só
+elas. Com `--jobs 12`, o estado de SP inteiro (645 cidades, 12 milhões de números) levou
+8,7 minutos, quase todos esperando a capital (cerca de 9 minutos sozinha). Os downloads
+ocupam alguns GB.
 
 > Rodar com o PHP do host (`php bin/import-cnefe.php ...`) exige certificados HTTPS
 > configurados; o XAMPP vem sem eles (configure `curl.cainfo` no `php.ini`).

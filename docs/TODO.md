@@ -7,6 +7,10 @@
   resumable (skips cities already imported) and going on past failures.
 - [x] Faster merge: streets counted in PHP, all-numeric staging, no `fgetcsv()`
   (Limeira: 17.6 s → 6 s).
+- [x] Parallel batch: `--jobs N`, biggest cities first (SP state: 645 cities in 8.7 min).
+- [ ] Merge small and mid-size cities in PHP memory and insert the final rows directly,
+  skipping the staging table; keep staging only for cities too big for memory. The
+  capital of SP alone takes ~9 min, mostly staging 5.5M rows and merging them.
 - [ ] **Fast autocomplete in big cities** with full-text search (MySQL `FULLTEXT` with
   the `ngram` parser, or a trigram index), scoring only the candidates it returns.
 - [ ] **Real routes beyond Limeira**: clip several cities into the OSRM map, or

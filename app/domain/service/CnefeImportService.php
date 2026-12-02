@@ -7,14 +7,10 @@ use app\domain\geo\CnefeCsvReader;
 use app\domain\geo\CnefeDownloader;
 use app\domain\geo\CnefeStreetTally;
 use app\domain\repository\CnefeRepository;
-use Throwable;
+use RuntimeException;
 
 class CnefeImportService extends ServiceAbstract
 {
-    public const STATUS_IMPORTED = 'imported';
-    public const STATUS_SKIPPED = 'skipped';
-    public const STATUS_FAILED = 'failed';
-
     public function __construct(
         private CnefeDownloader $downloader,
         private CnefeCsvReader $reader,
@@ -35,69 +31,47 @@ class CnefeImportService extends ServiceAbstract
     }
 
     /**
-     * Imports every municipality of a state, one at a time. Cities already
-     * imported are skipped unless $force, so an interrupted run resumes where
-     * it stopped. A failing city is logged and the loop goes on: one bad file
-     * must not cost the other few hundred.
+     * The municipalities of a state still to import, biggest first (by the
+     * size of their CNEFE file), so a parallel batch does not end waiting
+     * on one big city that started last. Those already imported are left
+     * out unless $force, so an interrupted batch resumes where it stopped.
      *
-     * @param callable(array{status: string, position: int, total: int, code: int, name: string,
-     *     streets: ?int, addresses: ?int, seconds: float, error: ?string}): void|null $onCity
-     *     called after each city, for progress output
-     *
-     * @return array{imported: int, skipped: int, failed: array<int, array{code: int, name: string, error: string}>}
+     * @return array{pending: array<int, array{code: int, name: string, size: int}>, skipped: int}
      */
-    public function importState(string $state, bool $force = false, ?callable $onCity = null): array
+    public function pendingMunicipalities(string $state, bool $force = false): array
     {
-        $state = strtoupper($state);
         $municipalities = $this->downloader->listMunicipalities($state);
-        $alreadyImported = $force ? [] : array_flip($this->repository->importedCityCodes());
-        $summary = ['imported' => 0, 'skipped' => 0, 'failed' => []];
-        $total = count($municipalities);
+        $imported = $force ? [] : array_flip($this->repository->importedCityCodes());
 
-        foreach ($municipalities as $index => $municipality) {
-            $start = microtime(true);
-            $event = [
-                'position' => $index + 1,
-                'total' => $total,
-                'code' => $municipality['code'],
-                'name' => $municipality['name'],
-                'streets' => null,
-                'addresses' => null,
-                'error' => null,
-            ];
-
-            if (isset($alreadyImported[$municipality['code']])) {
-                $summary['skipped']++;
-                $event['status'] = self::STATUS_SKIPPED;
-            } else {
-                try {
-                    $result = $this->importMunicipality($state, $municipality);
-                    $summary['imported']++;
-                    $event['status'] = self::STATUS_IMPORTED;
-                    $event['streets'] = $result['streets'];
-                    $event['addresses'] = $result['addresses'];
-                } catch (Throwable $e) {
-                    error_log("[CNEFE IMPORT] {$state} {$municipality['code']} {$municipality['name']}: " . $e->getMessage());
-                    $summary['failed'][] = ['code' => $municipality['code'], 'name' => $municipality['name'], 'error' => $e->getMessage()];
-                    $event['status'] = self::STATUS_FAILED;
-                    $event['error'] = $e->getMessage();
-                }
-            }
-
-            if ($onCity !== null) {
-                $onCity($event + ['seconds' => microtime(true) - $start]);
-            }
+        try {
+            $sizes = $this->downloader->zipSizes($state);
+        } catch (RuntimeException $e) {
+            // Only the order depends on sizes: without them, the batch still runs.
+            error_log("[CNEFE IMPORT] {$state}: no file sizes, keeping IBGE order (" . $e->getMessage() . ')');
+            $sizes = [];
         }
 
-        return $summary;
+        $pending = [];
+        foreach ($municipalities as $municipality) {
+            if (!isset($imported[$municipality['code']])) {
+                $pending[] = $municipality + ['size' => $sizes[$municipality['code']] ?? 0];
+            }
+        }
+        // usort is stable: equal sizes keep IBGE's (alphabetical) order.
+        usort($pending, fn ($a, $b) => $b['size'] <=> $a['size']);
+
+        return ['pending' => $pending, 'skipped' => count($municipalities) - count($pending)];
     }
 
     /**
+     * Downloads (if needed) and imports one municipality whose IBGE code is
+     * already known, replacing any previous import of it.
+     *
      * @param array{code: int, name: string} $municipality
      *
      * @return array{name: string, code: int, streets: int, addresses: int}
      */
-    private function importMunicipality(string $state, array $municipality): array
+    public function importMunicipality(string $state, array $municipality): array
     {
         $csvPath = $this->downloader->fetchCsv($state, $municipality['code']);
 
@@ -138,6 +112,11 @@ class CnefeImportService extends ServiceAbstract
         try {
             $this->repository->stage($code, $points);
 
+            // Only the final street list is needed from here on; the counts
+            // behind it (São Paulo: 50k streets) are released before the merge.
+            $streetList = $streets->streets();
+            unset($points, $streets);
+
             $counts = $this->repository->replaceCityFromStaging(
                 [
                     'city_code' => $code,
@@ -145,7 +124,7 @@ class CnefeImportService extends ServiceAbstract
                     'name' => $municipality['name'],
                     'name_normalized' => $this->normalizer->normalizeText($municipality['name']),
                 ],
-                $streets->streets()
+                $streetList
             );
         } finally {
             $this->repository->clearStaging($code);

@@ -82,6 +82,10 @@ class CnefeCsvReader
             }
         } finally {
             fclose($handle);
+            // A big city's caches hold tens of thousands of entries: freed
+            // here, they are not kept through the SQL merge that follows.
+            $this->streetCache = [];
+            $this->neighborhoodCache = [];
         }
     }
 

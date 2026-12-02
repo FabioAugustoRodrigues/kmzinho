@@ -16,4 +16,15 @@ class BrazilianStateTest extends TestCase
         $this->assertSame('TO', $codes[26]);
         $this->assertContains('DF', $codes);
     }
+
+    public function testKnowsEachUnitsIbgeCode(): void
+    {
+        $this->assertSame(35, BrazilianState::ibgeCode('sp'));
+        $this->assertSame(53, BrazilianState::ibgeCode('DF'));
+        $this->assertNull(BrazilianState::ibgeCode('XX'));
+
+        foreach (BrazilianState::codes() as $code) {
+            $this->assertNotNull(BrazilianState::ibgeCode($code), "{$code} has no IBGE code");
+        }
+    }
 }

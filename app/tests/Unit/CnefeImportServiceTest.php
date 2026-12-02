@@ -12,7 +12,7 @@ use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
 /**
- * The batch loop of importState(): what is skipped, retried and reported.
+ * What a batch imports and how a single city cleans up after itself.
  * Downloads and the database are mocked; the merge itself is covered by
  * Integration\CnefeImportTest.
  */
@@ -28,9 +28,6 @@ class CnefeImportServiceTest extends TestCase
     private CnefeRepository&MockObject $repository;
     private CnefeImportService $service;
 
-    /** @var int[] city codes passed to replaceCityFromStaging() */
-    private array $imported = [];
-
     protected function setUp(): void
     {
         $this->downloader = $this->createMock(CnefeDownloader::class);
@@ -41,97 +38,78 @@ class CnefeImportServiceTest extends TestCase
         $reader->method('rows')->willReturnCallback(fn () => yield from []);
 
         $this->repository = $this->createMock(CnefeRepository::class);
-        $this->repository->method('replaceCityFromStaging')->willReturnCallback(function (array $city) {
-            $this->imported[] = $city['city_code'];
-
-            return ['streets' => 10, 'addresses' => 100];
-        });
 
         $this->service = new CnefeImportService($this->downloader, $reader, $this->repository, new AddressNormalizer());
     }
 
-    public function testImportsEveryMunicipalityOfTheState(): void
+    public function testEveryMunicipalityIsPendingWhenNothingWasImported(): void
     {
         $this->repository->method('importedCityCodes')->willReturn([]);
 
-        $summary = $this->service->importState('sp');
+        $result = $this->service->pendingMunicipalities('SP');
 
-        $this->assertSame(['imported' => 3, 'skipped' => 0, 'failed' => []], $summary);
-        $this->assertSame([3500105, 3500204, 3526902], $this->imported);
+        $this->assertSame([3500105, 3500204, 3526902], array_column($result['pending'], 'code'));
+        $this->assertSame(0, $result['skipped']);
     }
 
-    public function testSkipsCitiesAlreadyImportedSoARunCanResume(): void
+    public function testCitiesAlreadyImportedAreSkippedSoABatchCanResume(): void
     {
-        $this->repository->method('importedCityCodes')->willReturn([3500105, 3526902]);
+        $this->repository->method('importedCityCodes')->willReturn([3500105, 3526902, 9999999]);
 
-        $summary = $this->service->importState('SP');
-
-        $this->assertSame(2, $summary['skipped']);
-        $this->assertSame([3500204], $this->imported);
+        $this->assertSame(
+            ['pending' => [['code' => 3500204, 'name' => 'Adolfo', 'size' => 0]], 'skipped' => 2],
+            $this->service->pendingMunicipalities('SP')
+        );
     }
 
-    public function testForceImportsAgainCitiesAlreadyImported(): void
+    public function testForceMakesEveryMunicipalityPending(): void
     {
         $this->repository->expects($this->never())->method('importedCityCodes');
 
-        $this->service->importState('SP', force: true);
-
-        $this->assertSame([3500105, 3500204, 3526902], $this->imported);
+        $this->assertCount(3, $this->service->pendingMunicipalities('SP', force: true)['pending']);
     }
 
-    public function testGoesOnPastAFailingCity(): void
+    public function testBiggestFilesComeFirst(): void
     {
         $this->repository->method('importedCityCodes')->willReturn([]);
-        $downloader = $this->createMock(CnefeDownloader::class);
-        $downloader->method('listMunicipalities')->willReturn(self::MUNICIPALITIES);
-        $downloader->method('fetchCsv')->willReturnCallback(function (string $state, int $code) {
-            if ($code === 3500204) {
-                throw new RuntimeException('Download failed');
-            }
+        $this->downloader->method('zipSizes')->willReturn([3500105 => 1000, 3526902 => 3_400_000]);
 
-            return "/tmp/{$code}.csv";
-        });
-        $reader = $this->createMock(CnefeCsvReader::class);
-        $reader->method('rows')->willReturnCallback(fn () => yield from []);
-        $service = new CnefeImportService($downloader, $reader, $this->repository, new AddressNormalizer());
-
-        $summary = $service->importState('SP');
-
-        $this->assertSame(2, $summary['imported']);
-        $this->assertSame([['code' => 3500204, 'name' => 'Adolfo', 'error' => 'Download failed']], $summary['failed']);
-        $this->assertSame([3500105, 3526902], $this->imported);
+        $this->assertSame(
+            [['code' => 3526902, 'size' => 3_400_000], ['code' => 3500105, 'size' => 1000], ['code' => 3500204, 'size' => 0]],
+            array_map(fn ($m) => ['code' => $m['code'], 'size' => $m['size']], $this->service->pendingMunicipalities('SP')['pending'])
+        );
     }
 
-    public function testReportsEachCity(): void
+    public function testWithoutFileSizesTheBatchStillRunsInIbgeOrder(): void
     {
-        $this->repository->method('importedCityCodes')->willReturn([3500105]);
-        $events = [];
+        $this->repository->method('importedCityCodes')->willReturn([]);
+        $this->downloader->method('zipSizes')->willThrowException(new RuntimeException('IBGE is down'));
 
-        $this->service->importState('SP', onCity: function (array $event) use (&$events) {
-            $events[] = $event;
-        });
+        $this->assertSame([3500105, 3500204, 3526902], array_column($this->service->pendingMunicipalities('SP')['pending'], 'code'));
+    }
 
-        $this->assertSame(['skipped', 'imported', 'imported'], array_column($events, 'status'));
-        $this->assertSame([1, 2, 3], array_column($events, 'position'));
-        $this->assertSame([3, 3, 3], array_column($events, 'total'));
-        $this->assertSame(['name' => 'Limeira', 'streets' => 10, 'addresses' => 100], [
-            'name' => $events[2]['name'], 'streets' => $events[2]['streets'], 'addresses' => $events[2]['addresses'],
-        ]);
+    public function testImportsAMunicipalityByCode(): void
+    {
+        $this->repository->expects($this->once())->method('replaceCityFromStaging')
+            ->with($this->callback(fn (array $city) => $city === [
+                'city_code' => 3526902, 'state' => 'SP', 'name' => 'Limeira', 'name_normalized' => 'limeira',
+            ]))
+            ->willReturn(['streets' => 10, 'addresses' => 100]);
+
+        $this->assertSame(
+            ['name' => 'Limeira', 'code' => 3526902, 'streets' => 10, 'addresses' => 100],
+            $this->service->importMunicipality('SP', ['code' => 3526902, 'name' => 'Limeira'])
+        );
     }
 
     public function testCleansUpStagingAndTheCsvEvenWhenTheMergeFails(): void
     {
-        $this->repository->method('importedCityCodes')->willReturn([]);
-        $repository = $this->createMock(CnefeRepository::class);
-        $repository->method('replaceCityFromStaging')->willThrowException(new RuntimeException('Deadlock'));
-        $repository->expects($this->exactly(6))->method('clearStaging');   // before and after, 3 cities
-        $this->downloader->expects($this->exactly(3))->method('discardCsv');
-        $reader = $this->createMock(CnefeCsvReader::class);
-        $reader->method('rows')->willReturnCallback(fn () => yield from []);
-        $service = new CnefeImportService($this->downloader, $reader, $repository, new AddressNormalizer());
+        $this->repository->method('replaceCityFromStaging')->willThrowException(new RuntimeException('Deadlock'));
+        $this->repository->expects($this->exactly(2))->method('clearStaging')->with(3526902);   // before and after
+        $this->downloader->expects($this->once())->method('discardCsv')->with('/tmp/3526902.csv');
 
-        $summary = $service->importState('SP');
+        $this->expectException(RuntimeException::class);
 
-        $this->assertCount(3, $summary['failed']);
+        $this->service->importMunicipality('SP', ['code' => 3526902, 'name' => 'Limeira']);
     }
 }
