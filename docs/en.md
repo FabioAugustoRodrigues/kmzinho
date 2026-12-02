@@ -39,7 +39,7 @@ Four Docker containers (three in development) and three external data sources:
 |---|---|
 | **caddy** (production only) | HTTPS entry point: gets and renews the Let's Encrypt certificate, forwards to the API with the client IP |
 | **api** (PHP 8.2 + Apache, iMono) | Layered code: HTTP (auth, rate limit, controllers) → services (orchestration, address resolution, street matching) → geo integrations behind interfaces → repositories (PDO) |
-| **mysql** (MySQL 8.4) | Technical data only: the CNEFE address base, the Nominatim cache, rate-limit counters and the provider throttle |
+| **mysql** (MySQL 8.4) | Technical data only: the CNEFE address base (plus a scratch table used while importing), the Nominatim cache, rate-limit counters and the provider throttle |
 | **osrm** (OSRM v26.4) | Serves the preprocessed road graph of the pilot city; routes in milliseconds |
 | **Nominatim** (internet) | Geocoding fallback, called only when CNEFE cannot place an address precisely; cached, at most 1 request/s |
 | **IBGE** (internet) | Source of the CNEFE files, downloaded by `bin/import-cnefe.php` (offline) |
@@ -114,7 +114,9 @@ docker compose exec api php bin/import-cnefe.php SP Limeira
 
 It looks up the municipality's IBGE code, downloads its CNEFE file (a few MB, cached
 in `data/cnefe/`), merges apartments of the same number, and loads streets and house
-numbers. Limeira takes about 10 seconds. Without an import the city still works,
+numbers. The CSV rows go first into the `cnefe_staging` table and are merged in SQL
+(`GROUP BY`), so PHP's memory does not grow with the size of the city (about 8 MB).
+Limeira takes about 20 seconds. Without an import the city still works,
 through Nominatim only, and without street-name correction.
 
 > Running it with the host PHP instead (`php bin/import-cnefe.php ...`) needs HTTPS

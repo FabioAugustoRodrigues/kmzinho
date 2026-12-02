@@ -2,14 +2,17 @@
 
 namespace app\domain\geo;
 
+use Generator;
 use RuntimeException;
 
 /**
- * Reads one municipality's CNEFE CSV and aggregates it into streets and
- * house numbers, ready for CnefeRepository::replaceCity().
+ * Reads one municipality's CNEFE CSV and yields one cleaned row at a time,
+ * ready for CnefeRepository::stage().
  *
  * CNEFE has one row per dwelling or establishment (each apartment of a
  * building repeats the street and number), in uppercase ASCII, ';'-separated.
+ * Merging those repeated rows happens later, in SQL: holding them here would
+ * make memory grow with the size of the city.
  */
 class CnefeCsvReader
 {
@@ -34,11 +37,14 @@ class CnefeCsvReader
     }
 
     /**
-     * @return array<int, array{street_type: string, name: string, name_normalized: string,
-     *     neighborhood: string, addresses: array<int, array{lat: float, lng: float,
-     *     geo_level: int, postal_code: ?string}>}>
+     * Rows without a usable house number still count: they vote for the
+     * street's display name and neighborhood. Their number fields are null.
+     *
+     * @return Generator<int, array{street_type: string, name_normalized: string, name: string,
+     *     neighborhood: string, number: ?int, lat: ?string, lng: ?string, geo_level: ?int,
+     *     postal_code: ?string}>
      */
-    public function read(string $csvPath): array
+    public function rows(string $csvPath): Generator
     {
         $handle = @fopen($csvPath, 'r');
         if ($handle === false) {
@@ -47,20 +53,20 @@ class CnefeCsvReader
 
         try {
             $columns = $this->readHeader($handle);
-            $streets = [];
 
             while (($row = fgetcsv($handle, 0, ';')) !== false) {
                 if (count($row) < count($columns)) {
                     continue;
                 }
 
-                $this->accumulate($streets, $this->pick($row, $columns));
+                $cleaned = $this->clean($this->pick($row, $columns));
+                if ($cleaned !== null) {
+                    yield $cleaned;
+                }
             }
         } finally {
             fclose($handle);
         }
-
-        return array_values(array_map(fn ($street) => $this->finish($street), $streets));
     }
 
     /**
@@ -89,73 +95,44 @@ class CnefeCsvReader
         return $picked;
     }
 
-    private function accumulate(array &$streets, array $row): void
+    private function clean(array $row): ?array
     {
         $rawName = preg_replace('/\s+/', ' ', trim($row['NOM_TITULO_SEGLOGR'] . ' ' . $row['NOM_SEGLOGR']));
         $nameNormalized = $this->normalizer->normalizeStreet($rawName);
 
         if ($nameNormalized === '' || str_contains($nameNormalized, self::UNNAMED)) {
-            return;
+            return null;
         }
 
-        $type = $this->normalizer->normalizeText($row['NOM_TIPO_SEGLOGR']);
-        $key = $type . '|' . $nameNormalized;
-
-        $street = &$streets[$key];
-        $street['street_type'] = $type;
-        $street['name_normalized'] = $nameNormalized;
-        $this->increment($street['variants'], trim($row['NOM_TIPO_SEGLOGR'] . ' ' . $rawName));
-        $this->increment($street['neighborhoods'], $row['DSC_LOCALIDADE']);
-        $street['numbers'] ??= [];
+        $cleaned = [
+            'street_type' => $this->normalizer->normalizeText($row['NOM_TIPO_SEGLOGR']),
+            'name_normalized' => $nameNormalized,
+            'name' => $this->displayName(trim($row['NOM_TIPO_SEGLOGR'] . ' ' . $rawName)),
+            'neighborhood' => $this->displayName($row['DSC_LOCALIDADE']),
+            'number' => null,
+            'lat' => null,
+            'lng' => null,
+            'geo_level' => null,
+            'postal_code' => null,
+        ];
 
         $number = $this->normalizer->houseNumber($row['NUM_ENDERECO']);
         $level = (int) $row['NV_GEO_COORD'];
 
         if ($number === null || $level < 1 || $level > self::MAX_GEO_LEVEL
             || !is_numeric($row['LATITUDE']) || !is_numeric($row['LONGITUDE'])) {
-            return;
+            return $cleaned;
         }
 
-        $current = $street['numbers'][$number] ?? null;
-
-        // Only the most precise rows of a number count; a better level resets
-        // the average, a worse one is ignored.
-        if ($current === null || $level < $current['level']) {
-            $current = ['level' => $level, 'lat' => 0.0, 'lng' => 0.0, 'count' => 0, 'postal_codes' => []];
-        } elseif ($level > $current['level']) {
-            return;
-        }
-
-        $current['lat'] += (float) $row['LATITUDE'];
-        $current['lng'] += (float) $row['LONGITUDE'];
-        $current['count']++;
-        if (preg_match('/^\d{8}$/', $row['CEP']) === 1) {
-            $this->increment($current['postal_codes'], $row['CEP']);
-        }
-
-        $street['numbers'][$number] = $current;
-    }
-
-    private function finish(array $street): array
-    {
-        $addresses = [];
-        foreach ($street['numbers'] as $number => $data) {
-            $addresses[$number] = [
-                'lat' => round($data['lat'] / $data['count'], 7),
-                'lng' => round($data['lng'] / $data['count'], 7),
-                'geo_level' => $data['level'],
-                'postal_code' => $this->mostFrequent($data['postal_codes']),
-            ];
-        }
-        ksort($addresses);
-
+        // Coordinates stay strings: MySQL stores them as DECIMAL and averages
+        // them exactly, with no float rounding on the way.
         return [
-            'street_type' => $street['street_type'],
-            'name' => $this->displayName($this->mostFrequent($street['variants'])),
-            'name_normalized' => $street['name_normalized'],
-            'neighborhood' => $this->displayName((string) $this->mostFrequent($street['neighborhoods'])),
-            'addresses' => $addresses,
-        ];
+            'number' => $number,
+            'lat' => $row['LATITUDE'],
+            'lng' => $row['LONGITUDE'],
+            'geo_level' => $level,
+            'postal_code' => preg_match('/^\d{8}$/', $row['CEP']) === 1 ? $row['CEP'] : null,
+        ] + $cleaned;
     }
 
     /**
@@ -173,24 +150,5 @@ class CnefeCsvReader
         }
 
         return implode(' ', $words);
-    }
-
-    private function increment(?array &$counts, string $value): void
-    {
-        $counts ??= [];
-        if ($value !== '') {
-            $counts[$value] = ($counts[$value] ?? 0) + 1;
-        }
-    }
-
-    private function mostFrequent(array $counts): ?string
-    {
-        if (empty($counts)) {
-            return null;
-        }
-
-        arsort($counts);
-
-        return (string) array_key_first($counts);
     }
 }

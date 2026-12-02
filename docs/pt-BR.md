@@ -41,7 +41,7 @@ Quatro containers Docker (três em desenvolvimento) e três fontes de dados exte
 |---|---|
 | **caddy** (só em produção) | porta de entrada HTTPS: obtém e renova o certificado do Let's Encrypt e repassa para a API com o IP do cliente |
 | **api** (PHP 8.2 + Apache, iMono) | Código em camadas: HTTP (autenticação, rate limit, controllers) → serviços (orquestração, resolução de endereço, correção de ruas) → integrações geográficas atrás de interfaces → repositórios (PDO) |
-| **mysql** (MySQL 8.4) | Só dados técnicos: a base de endereços do CNEFE, o cache do Nominatim, os contadores de rate limit e o controle de ritmo dos provedores |
+| **mysql** (MySQL 8.4) | Só dados técnicos: a base de endereços do CNEFE (e uma tabela de rascunho usada durante a importação), o cache do Nominatim, os contadores de rate limit e o controle de ritmo dos provedores |
 | **osrm** (OSRM v26.4) | Serve o grafo de ruas pré-processado da cidade piloto; calcula rotas em milissegundos |
 | **Nominatim** (internet) | Geocodificação de reserva, chamada só quando o CNEFE não localiza o endereço com precisão; com cache e no máximo 1 requisição por segundo |
 | **IBGE** (internet) | Fonte dos arquivos do CNEFE, baixados pelo `bin/import-cnefe.php` (offline) |
@@ -117,7 +117,9 @@ docker compose exec api php bin/import-cnefe.php SP Limeira
 
 O script descobre o código IBGE do município, baixa o arquivo do CNEFE (alguns MB,
 guardados em `data/cnefe/`), junta os apartamentos de um mesmo número e carrega ruas e
-números. Limeira leva cerca de 10 segundos. Sem importação a cidade continua
+números. As linhas do CSV vão primeiro para a tabela `cnefe_staging` e são juntadas em
+SQL (`GROUP BY`), então a memória do PHP não cresce com o tamanho da cidade (cerca de
+8 MB). Limeira leva cerca de 20 segundos. Sem importação a cidade continua
 funcionando, só pelo Nominatim e sem correção de nomes de rua.
 
 > Rodar com o PHP do host (`php bin/import-cnefe.php ...`) exige certificados HTTPS

@@ -107,6 +107,31 @@ CREATE TABLE IF NOT EXISTS cnefe_addresses (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ---------------------------------------------------------------------
+-- cnefe_staging
+-- Scratch space for an import: the CSV's rows, cleaned but not merged,
+-- one per dwelling. Merging them in SQL (GROUP BY) instead of in a PHP
+-- array keeps the importer's memory flat for any city size. Rows of a
+-- city exist only while it is being imported. id keeps the CSV order,
+-- which breaks ties when picking the most frequent name or postal code.
+-- number is NULL for rows that only vote for the street's name.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS cnefe_staging (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    city_code INT UNSIGNED NOT NULL,
+    street_type VARCHAR(40) NOT NULL,
+    name_normalized VARCHAR(150) NOT NULL,
+    name VARCHAR(160) NOT NULL,
+    neighborhood VARCHAR(120) NOT NULL,
+    number INT UNSIGNED NULL,
+    lat DECIMAL(10,7) NULL,
+    lng DECIMAL(10,7) NULL,
+    geo_level TINYINT UNSIGNED NULL,
+    postal_code CHAR(8) NULL,
+    PRIMARY KEY (id),
+    KEY idx_cnefe_staging_street (city_code, street_type, name_normalized, number, geo_level)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ---------------------------------------------------------------------
 -- provider_throttle
 -- Timestamp of the last call to each external provider, to respect
 -- limits such as Nominatim's 1 request/second across concurrent PHP

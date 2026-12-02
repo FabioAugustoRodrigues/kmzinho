@@ -7,6 +7,10 @@ use app\domain\geo\CnefeCsvReader;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
+/**
+ * The reader only cleans rows; merging them is CnefeRepository's job (see
+ * Integration\CnefeImportTest).
+ */
 class CnefeCsvReaderTest extends TestCase
 {
     /** Real CNEFE header, trimmed of columns the reader does not use. */
@@ -24,65 +28,60 @@ class CnefeCsvReaderTest extends TestCase
         @unlink($this->path);
     }
 
-    public function testMergesApartmentsOfTheSameNumber(): void
+    public function testCleansARow(): void
     {
-        $streets = $this->read([
+        $rows = $this->read(['1;13480005;VILA SAO JOAO;RUA;SENADOR;VERGUEIRO;485;;-22.5600;-47.4000;1']);
+
+        $this->assertSame([[
+            'number' => 485,
+            'lat' => '-22.5600',
+            'lng' => '-47.4000',
+            'geo_level' => 1,
+            'postal_code' => '13480005',
+            'street_type' => 'rua',
+            'name_normalized' => 'senador vergueiro',
+            'name' => 'Rua Senador Vergueiro',
+            'neighborhood' => 'Vila Sao Joao',
+        ]], $rows);
+    }
+
+    public function testKeepsApartmentsOfTheSameNumberAsSeparateRows(): void
+    {
+        $rows = $this->read([
             '1;13480005;CENTRO;RUA;SENADOR;VERGUEIRO;485;;-22.5600;-47.4000;1',
             '2;13480005;CENTRO;RUA;SENADOR;VERGUEIRO;485;;-22.5602;-47.4002;2',
-            '3;13480005;CENTRO;RUA;SENADOR;VERGUEIRO;485;;-22.5604;-47.4004;2',
-            '4;13480001;CENTRO;RUA;SENADOR;VERGUEIRO;500;;-22.5610;-47.4010;3',
         ]);
 
-        $this->assertCount(1, $streets);
-        $street = $streets[0];
-
-        $this->assertSame('rua', $street['street_type']);
-        $this->assertSame('Rua Senador Vergueiro', $street['name']);
-        $this->assertSame('senador vergueiro', $street['name_normalized']);
-        $this->assertSame('Centro', $street['neighborhood']);
-        $this->assertSame([485, 500], array_keys($street['addresses']));
-
-        // Level 1 beats level 2: the two adjusted apartment points are ignored.
-        $this->assertSame(['lat' => -22.56, 'lng' => -47.4, 'geo_level' => 1, 'postal_code' => '13480005'], $street['addresses'][485]);
+        $this->assertSame([485, 485], array_column($rows, 'number'));
     }
 
-    public function testAveragesPointsOfTheSameBestLevel(): void
+    public function testRowsWithoutAUsableNumberStillNameTheStreet(): void
     {
-        $streets = $this->read([
-            '1;13480005;CENTRO;RUA;;JOSE;10;;-22.5600;-47.4000;2',
-            '2;13480005;CENTRO;RUA;;JOSE;10;;-22.5604;-47.4004;2',
-        ]);
-
-        $this->assertSame(-22.5602, $streets[0]['addresses'][10]['lat']);
-        $this->assertSame(-47.4002, $streets[0]['addresses'][10]['lng']);
-    }
-
-    public function testSkipsCoarseLevelsAndMissingNumbersButKeepsTheStreet(): void
-    {
-        $streets = $this->read([
+        $rows = $this->read([
             '1;13480005;JARDIM;RUA;;FLORES;0;SN;-22.5600;-47.4000;1',
             '2;13480005;JARDIM;RUA;;FLORES;20;;-22.5600;-47.4000;4',
+            '3;13480005;JARDIM;RUA;;FLORES;30;;;-47.4000;1',
         ]);
 
-        $this->assertSame('Rua Flores', $streets[0]['name']);
-        $this->assertSame([], $streets[0]['addresses']);
+        $this->assertCount(3, $rows);
+        foreach ($rows as $row) {
+            $this->assertSame('Rua Flores', $row['name']);
+            $this->assertNull($row['number']);
+            $this->assertNull($row['lat']);
+            $this->assertNull($row['geo_level']);
+        }
     }
 
-    public function testSameNameWithDifferentTypesAreDifferentStreets(): void
+    public function testDropsMalformedPostalCodes(): void
     {
-        $streets = $this->read([
-            '1;13480005;CENTRO;RUA;;ANTONIO CONSELHEIRO;10;;-22.58;-47.42;1',
-            '2;13480005;CENTRO;AVENIDA;;ANTONIO CONSELHEIRO;10;;-22.59;-47.43;1',
-        ]);
+        $rows = $this->read(['1;1348;CENTRO;RUA;;JOSE;10;;-22.56;-47.40;1']);
 
-        $this->assertEqualsCanonicalizing(['Rua Antonio Conselheiro', 'Avenida Antonio Conselheiro'], array_column($streets, 'name'));
+        $this->assertNull($rows[0]['postal_code']);
     }
 
     public function testIgnoresUnnamedStreets(): void
     {
-        $streets = $this->read(['1;13480005;CENTRO;RUA;;SEM DENOMINACAO;10;;-22.58;-47.42;1']);
-
-        $this->assertSame([], $streets);
+        $this->assertSame([], $this->read(['1;13480005;CENTRO;RUA;;SEM DENOMINACAO;10;;-22.58;-47.42;1']));
     }
 
     public function testRejectsFilesThatAreNotCnefe(): void
@@ -91,13 +90,13 @@ class CnefeCsvReaderTest extends TestCase
 
         $this->expectException(RuntimeException::class);
 
-        (new CnefeCsvReader(new AddressNormalizer()))->read($this->path);
+        iterator_to_array((new CnefeCsvReader(new AddressNormalizer()))->rows($this->path));
     }
 
     private function read(array $rows): array
     {
         file_put_contents($this->path, self::HEADER . "\n" . implode("\n", $rows) . "\n");
 
-        return (new CnefeCsvReader(new AddressNormalizer()))->read($this->path);
+        return iterator_to_array((new CnefeCsvReader(new AddressNormalizer()))->rows($this->path), false);
     }
 }

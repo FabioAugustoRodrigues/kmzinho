@@ -19,7 +19,8 @@ class CnefeImportService extends ServiceAbstract
 
     /**
      * Downloads (if needed) and imports one municipality, replacing any
-     * previous import of it.
+     * previous import of it. The CSV streams into cnefe_staging and is merged
+     * there in SQL, so memory stays flat whatever the size of the city.
      *
      * @return array{name: string, code: int, streets: int, addresses: int}
      */
@@ -28,23 +29,29 @@ class CnefeImportService extends ServiceAbstract
         $municipality = $this->downloader->findMunicipality($state, $city);
         $csvPath = $this->downloader->fetchCsv($state, $municipality['code']);
 
-        $streets = $this->reader->read($csvPath);
+        $code = $municipality['code'];
 
-        $this->repository->replaceCity(
-            [
-                'city_code' => $municipality['code'],
+        // A previous run that died halfway may have left rows behind.
+        $this->repository->clearStaging($code);
+
+        try {
+            $this->repository->stage($code, $this->reader->rows($csvPath));
+
+            $counts = $this->repository->replaceCityFromStaging([
+                'city_code' => $code,
                 'state' => $state,
                 'name' => $municipality['name'],
                 'name_normalized' => $this->normalizer->normalizeText($municipality['name']),
-            ],
-            $streets
-        );
+            ]);
+        } finally {
+            $this->repository->clearStaging($code);
+        }
 
         return [
             'name' => $municipality['name'],
-            'code' => $municipality['code'],
-            'streets' => count($streets),
-            'addresses' => array_sum(array_map(fn ($street) => count($street['addresses']), $streets)),
+            'code' => $code,
+            'streets' => $counts['streets'],
+            'addresses' => $counts['addresses'],
         ];
     }
 }
