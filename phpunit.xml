@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!--
+  stderr="true": PHPUnit writes its progress with fwrite() to stderr instead of
+  print. In the CLI, print counts as "headers sent", and from PHP 8.3 on
+  http_response_code() then refuses to set the status, so every feature test
+  (which reads the status the controllers set) would see false.
+-->
 <phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
          bootstrap="app/tests/bootstrap.php"
-         colors="true">
+         colors="true"
+         stderr="true">
     <testsuites>
         <testsuite name="Unit">
             <directory>app/tests/Unit</directory>

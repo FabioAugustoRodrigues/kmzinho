@@ -27,9 +27,10 @@ abstract class FeatureTestCase extends DatabaseTestCase
     {
         $request = new Request($data, $method, $uri, $headers);
 
-        // Outside a real HTTP server, header()/http_response_code() warn with
-        // "headers already sent" once PHPUnit has printed anything. That is
-        // harmless here, so it is silenced only at this dispatch point,
+        // The status is read back with http_response_code(), which only works
+        // while no output has been sent: phpunit.xml sends PHPUnit's own
+        // output to stderr for that. Any stray "headers already sent" warning
+        // is harmless here, so it is silenced only at this dispatch point,
         // without touching the framework core.
         // Controllers print their response, while RequestHandler *returns* the
         // error response; echoing the return value mirrors Application::run().
